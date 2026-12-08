@@ -24,7 +24,7 @@ Deployment](#windows-standalone-deployment).
 ## Prerequisites
 
 - A Linux system with systemd support.
-- [Go](https://golang.org/dl/) (v1.23.2 or later, per `go.mod` — if building directly) or Docker (if using Docker for building).
+- [Go](https://golang.org/dl/) (v1.23.2 or later, per `go.mod`) or Docker — only if building the service yourself instead of downloading a release.
 - Docker and Docker Compose (for the SFTPGo service).
 - Ensure required ports are open:
   - **Main Fax Service: 8080** (configurable via `PORT` in `.env`)
@@ -40,18 +40,28 @@ git clone https://github.com/sagostin/synergymattersfax.git
 cd synergymattersfax
 ```
 
-### 2. Build the Main Fax Service
+### 2. Get the Main Fax Service
 
-You have two options to build the main service binary:
+Download a prebuilt binary, or build it yourself.
 
-#### Option A: Build on the Host
+#### Option A: Download a Release (no Go required)
+For 64-bit x86 Linux, with your deployment directory being
+`/home/ubuntu/synergymattersfax`:
+```bash
+curl -fLO https://github.com/sagostin/synergymattersfax/releases/latest/download/synergymatters_fax_linux_amd64.tar.gz
+tar -xzf synergymatters_fax_linux_amd64.tar.gz -C /home/ubuntu/synergymattersfax
+```
+To update, stop the service, repeat these commands, and start it again. The
+archive never contains a `.env`, so your config is kept.
+
+#### Option B: Build on the Host
 Ensure Go (v1.23.2 or later, matching `go.mod`) is installed and run:
 ```bash
 go build -o synergymatters_fax .
 ```
 Then move the binary to your deployment directory (e.g., `/home/ubuntu/synergymattersfax`).
 
-#### Option B: Build via Docker
+#### Option C: Build via Docker
 Run the build script:
 ```bash
 sudo ./build.sh
@@ -114,7 +124,23 @@ On first access, configure the SFTPGo admin user and then create additional user
 
 On Windows, you can run the fax service without Docker/SFTPGo. The FTP portion is optional and only needed for integration with other software.
 
-### Building for Windows
+### Download a Release (no Go required)
+
+1. Download `synergymatters_fax_windows_amd64.zip` from the
+   [latest release](https://github.com/sagostin/synergymattersfax/releases/latest)
+   and extract it to your deployment directory (e.g. `C:\FaxService`).
+2. Copy `sample.env` to `.env` and edit it (see [Configuration](#configuration)).
+3. If you need outbound faxing, create the `synergyfaxq` folder inside
+   `FTP_ROOT` before starting the service. The outbound watcher is skipped
+   if that folder doesn't exist at startup.
+
+To update, stop the service, extract the new zip over the old files, and
+start it again. The zip never contains a `.env`, so your config is kept.
+
+The exe is not code-signed, so Windows SmartScreen may warn the first time
+you run it.
+
+### Building for Windows Manually
 
 Cross-compile from Linux/Mac:
 ```bash
@@ -488,6 +514,21 @@ The sweeper uses each file's modification time (`mtime`):
   retained, set its mtime back manually.
 - The retention clock is wall-clock based, not based on the receipt
   notification — clock skew on the fax server affects deletion timing.
+
+## Publishing a Release
+
+Push a `v*` tag and GitHub Actions builds the Windows and
+Linux (64-bit x86) packages and publishes them:
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+Or do it in the browser: **Releases → Draft a new release**, create a new
+`v*` tag and publish; the packages are attached a few minutes later. Tags with a
+hyphen pushed from git (e.g. `v1.1.0-rc1`) are published as pre-releases.
+
+Pushes to `master` and pull requests also build the packages, available under
+**Artifacts** on the workflow run, without publishing a release.
 
 ## Accessing the Services
 
