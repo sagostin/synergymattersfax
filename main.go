@@ -217,6 +217,17 @@ func main() {
 		return val == "true" || val == "1"
 	}
 
+	// Timezone for .recv timestamps. Checked here so a bad value fails at
+	// startup rather than when a fax arrives.
+	faxTimezone := strings.TrimSpace(os.Getenv("FAX_TIMEZONE"))
+	if faxTimezone == "" {
+		faxTimezone = "America/Vancouver"
+	}
+	faxLocation, err := time.LoadLocation(faxTimezone)
+	if err != nil {
+		log.Fatalf("Invalid FAX_TIMEZONE %q (use a name like America/Toronto, or Local): %v", faxTimezone, err)
+	}
+
 	// Shut down receiving lines when killed
 	sigchan := make(chan os.Signal, 1)
 	signal.Notify(sigchan, syscall.SIGTERM, syscall.SIGINT)
@@ -291,11 +302,7 @@ func main() {
 				}
 			}
 		} else {
-			loc, err := time.LoadLocation("America/Vancouver")
-			if err != nil {
-				log.Fatalf("Failed to load location: %v", err)
-			}
-			recvTime := time.Now().In(loc).Format("01/02/06 15:04")
+			recvTime := time.Now().In(faxLocation).Format("01/02/06 15:04")
 
 			recvFilename := pdfName + ".recv"
 			recvLocalPath := filepath.Join(os.Getenv("FTP_ROOT")+FaxDir, recvFilename)

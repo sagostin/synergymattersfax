@@ -82,6 +82,7 @@ SUMATRA_PDF_PATH=./SumatraPDF.exe   # Windows-only; ignored on Linux
 PRINT_ONLY_MODE=false               # Windows-only; harmless no-op on Linux
 FAX_RETENTION_HOURS=24              # 0 disables cleanup; received PDFs accumulate forever otherwise
 FAX_CLEANUP_INTERVAL_MINUTES=60     # How often the cleanup sweeper runs
+FAX_TIMEZONE=America/Vancouver      # Timezone for .recv timestamps; "Local" uses the server's
 ```
 
 **Understanding the PORT setting:**
@@ -168,6 +169,7 @@ PRINT_ONLY_MODE=false
 PRINTER_NAME=Your Printer Name Here
 FAX_RETENTION_HOURS=24
 FAX_CLEANUP_INTERVAL_MINUTES=60
+FAX_TIMEZONE=America/Vancouver
 ```
 
 **Understanding the PORT setting:**
@@ -244,16 +246,17 @@ file next to the PDF in `FTP_ROOT` (or `FTP_ROOT\synergyfaxq\` if the
 default `FaxDir` is in use). The file is plain text, four lines:
 
 ```
-MM/DD/YY HH:MM       <- receive time, America/Vancouver timezone
+MM/DD/YY HH:MM       <- receive time, in FAX_TIMEZONE
 ttyS0                <- hardcoded device identifier
 {baseName}timestamp  <- PDF base name (without .pdf extension)
 caller ID number     <- CIDNum from the inbound webhook payload
 ```
 
-> ⚠️ **The timestamp is hardcoded to `America/Vancouver`** at
-> `main.go:294`, not driven by the server's local timezone. If you run
-> the service elsewhere and need timestamps in another zone, edit that
-> line. There is no env var for this.
+The timestamp uses `FAX_TIMEZONE`, which defaults to `America/Vancouver`
+regardless of the server's own timezone. Set it to an
+[IANA timezone name](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones)
+such as `America/Toronto`, or to `Local` to use the server's timezone. The
+service refuses to start if the value isn't valid.
 
 Downstream tools that already consume HylaFax `.recv` files can pick
 this up unchanged. The file is **not** written when
