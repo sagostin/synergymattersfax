@@ -1,0 +1,88 @@
+name: Build
+
+# - Pushes to master and pull requests: build only (packages attached to the run).
+# - Pushing a v* tag: build, then publish the packages to GitHub Releases.
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GOARCH: amd64
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+
+      - name: Build Windows
+        env:
+          GOOS: windows
+        run: |
+          go vet ./...
+          go build -trimpath -o build/windows/synergymatters_fax.exe .
+
+      - name: Build Linux
+        env:
+          GOOS: linux
+        run: |
+          go vet ./...
+          go build -trimpath -o build/linux/synergymatters_fax .
+
+      - name: Package
+        run: |
+          # sample.env, never .env: extracting an update must not replace live config.
+          cp sample.env README.md LICENSE build/windows/
+          cp sample.env README.md LICENSE synergymattersfax.service build/linux/
+          mkdir dist
+          (cd build/windows && zip ../../dist/synergymatters_fax_windows_amd64.zip *)
+          tar -C build/linux --owner=0 --group=0 -czf dist/synergymatters_fax_linux_amd64.tar.gz \
+            synergymatters_fax sample.env README.md LICENSE synergymattersfax.service
+          cd dist
+          sha256sum synergymatters_fax_* > checksums.txt
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages
+          path: dist
+
+      - name: Publish release
+        run: |
+          # The release already exists if the tag was created from the GitHub
+          # Releases page, or if this job is being re-run.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            # Tags like v1.2.0-rc1 become pre-releases.
+            prerelease=false
+            [[ "$TAG" == *-* ]] && prerelease=true
+            gh release create "$TAG" dist/* \
+              --verify-tag --title "$TAG" --generate-notes --prerelease="$prerelease"
+          fi
