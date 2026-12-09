@@ -28,9 +28,33 @@ import (
 )
 
 const (
-	FaxDir      = "/synergyfaxq" // Subdirectory for fax files (relative to FTP_ROOT). On Windows, set to "" to save directly to FTP_ROOT path.
-	JobIDPrefix = ""
+	defaultFaxDir = "/synergyfaxq"
+	JobIDPrefix   = ""
 )
+
+// FaxDir is the subdirectory for fax files, relative to FTP_ROOT. It
+// defaults to /synergyfaxq and is resolved once at startup from
+// USE_FAX_DIR / FAX_DIR (see main). An empty value means files are
+// written directly to FTP_ROOT.
+var FaxDir = defaultFaxDir
+
+// normalizeFaxDir turns a raw FAX_DIR value into the form that gets
+// appended to FTP_ROOT: either "" (write directly to FTP_ROOT) or
+// "/subdir" with a single leading separator and no trailing one.
+func normalizeFaxDir(v string) string {
+	v = strings.TrimSpace(v)
+	v = strings.TrimRight(v, `/\`)
+	if v == "" {
+		return ""
+	}
+	if strings.Contains(v, "..") {
+		log.Fatalf("Invalid FAX_DIR %q: path traversal segments are not allowed", v)
+	}
+	if !strings.HasPrefix(v, "/") {
+		v = "/" + v
+	}
+	return v
+}
 
 // --- Approach 1: Using part of the UUID ---
 
@@ -216,6 +240,18 @@ func main() {
 		}
 		return val == "true" || val == "1"
 	}
+
+	// Fax directory: defaults to /synergyfaxq. Set USE_FAX_DIR=true plus
+	// FAX_DIR=<subdir> to override; an empty FAX_DIR with USE_FAX_DIR=true
+	// writes directly into FTP_ROOT. Resolved before any handler or
+	// background goroutine reads FaxDir.
+	if getEnvBool("USE_FAX_DIR", false) {
+		FaxDir = normalizeFaxDir(os.Getenv("FAX_DIR"))
+		log.Printf("Fax directory override enabled (USE_FAX_DIR=true), FAX_DIR=%q", os.Getenv("FAX_DIR"))
+	} else {
+		log.Printf("Fax directory override disabled (USE_FAX_DIR unset/false); using default %s", defaultFaxDir)
+	}
+	log.Printf("Resolved fax directory: %s", os.Getenv("FTP_ROOT")+FaxDir)
 
 	// Timezone for .recv timestamps. Checked here so a bad value fails at
 	// startup rather than when a fax arrives.

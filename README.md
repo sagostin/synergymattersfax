@@ -73,6 +73,8 @@ Extract the built binary, rename it to `synergymatters_fax`, and place it in `/h
 Create a `.env` file in the repository root (or in your deployment directory) with the following content. Adjust the values as needed:
 ```env
 FTP_ROOT=./synergyfax_ftp
+USE_FAX_DIR=false                   # true = honor FAX_DIR; false = use /synergyfaxq
+FAX_DIR=synergyfaxq                 # Subdirectory under FTP_ROOT; empty = write straight into FTP_ROOT
 FAX_NUMBER=TEN_DIGIT_NUMBER_HERE
 SEND_WEBHOOK_URL=http://YOUR_FAX_SERVER_URL:8080/fax/send
 SEND_WEBHOOK_USERNAME=YOUR_USERNAME_HERE
@@ -89,6 +91,11 @@ FAX_TIMEZONE=America/Vancouver      # Timezone for .recv timestamps; "Local" use
 - The server listens on port **8080 by default**.
 - To change the port, edit `PORT=8080` in your `.env` file (e.g., `PORT=9090`).
 - If you omit the `PORT` line entirely, the server will still default to 8080.
+
+**Understanding the fax directory:** faxes are written to `FTP_ROOT/synergyfaxq/`
+unless `USE_FAX_DIR=true` is set, in which case `FAX_DIR` decides the
+subdirectory (empty = straight into `FTP_ROOT`). See
+[Fax Directory](#fax-directory).
 
 ### 4. Install and Start the Systemd Service
 
@@ -131,8 +138,9 @@ On Windows, you can run the fax service without Docker/SFTPGo. The FTP portion i
    [latest release](https://github.com/sagostin/synergymattersfax/releases/latest)
    and extract it to your deployment directory (e.g. `C:\FaxService`).
 2. Copy `sample.env` to `.env` and edit it (see [Configuration](#configuration)).
-3. If you need outbound faxing, create the `synergyfaxq` folder inside
-   `FTP_ROOT` before starting the service. The outbound watcher is skipped
+3. If you need outbound faxing, create the fax directory inside
+   `FTP_ROOT` before starting the service (`synergyfaxq` by default — see
+   [Fax Directory](#fax-directory)). The outbound watcher is skipped
    if that folder doesn't exist at startup.
 
 To update, stop the service, extract the new zip over the old files, and
@@ -159,6 +167,8 @@ Create a `.env` file in your deployment directory:
 
 ```env
 FTP_ROOT=C:\FaxStorage
+USE_FAX_DIR=false
+FAX_DIR=synergyfaxq
 FAX_NUMBER=TEN_DIGIT_NUMBER_HERE
 SEND_WEBHOOK_URL=http://YOUR_FAX_SERVER_URL:8080/fax/send
 SEND_WEBHOOK_USERNAME=YOUR_USERNAME_HERE
@@ -177,13 +187,18 @@ FAX_TIMEZONE=America/Vancouver
 - To change the port, edit `PORT=8080` in your `.env` file (e.g., `PORT=9090`).
 - If you omit the `PORT` line entirely, the server will still default to 8080.
 
-**Path Simplification:** To save PDFs directly to `FTP_ROOT` without a subdirectory, edit `main.go` and change line 31:
+**Path Simplification:** faxes are written to `FTP_ROOT\synergyfaxq\` by default.
+No rebuild is needed to change that — see [Fax Directory](#fax-directory). To save
+PDFs directly to `FTP_ROOT` without a subdirectory:
 
-```go
-FaxDir      = ""  // Set to "" to save directly to FTP_ROOT
+```env
+USE_FAX_DIR=true
+FAX_DIR=
 ```
 
-With `FaxDir = ""`, faxes will be saved to `C:\FaxStorage\{UUID}{timestamp}.pdf` instead of `C:\FaxStorage\synergyfaxq\{UUID}{timestamp}.pdf`. (Same applies on Linux.)
+With an empty `FAX_DIR`, faxes are saved to `C:\FaxStorage\{UUID}{timestamp}.pdf`
+instead of `C:\FaxStorage\synergyfaxq\{UUID}{timestamp}.pdf`. (Same applies on
+Linux.)
 
 ### Running as a Windows Service with Servy
 
@@ -242,8 +257,9 @@ Common network share formats:
 #### `.recv` file format
 
 For each received fax the service writes a HylaFax-compatible `.recv`
-file next to the PDF in `FTP_ROOT` (or `FTP_ROOT\synergyfaxq\` if the
-default `FaxDir` is in use). The file is plain text, four lines:
+file next to the PDF in the fax directory (`FTP_ROOT\synergyfaxq\` by
+default — see [Fax Directory](#fax-directory)). The file is plain text,
+four lines:
 
 ```
 MM/DD/YY HH:MM       <- receive time, in FAX_TIMEZONE
@@ -262,15 +278,16 @@ Downstream tools that already consume HylaFax `.recv` files can pick
 this up unchanged. The file is **not** written when
 `PRINT_ONLY_MODE=true`.
 
-The `synergyfaxq` subdirectory is auto-created on first receive via
-`os.MkdirAll` — if you point an SFTPGo user root at `FTP_ROOT` you do
-not need to pre-create it.
+The fax directory (when it isn't `FTP_ROOT` itself) is auto-created on
+first receive via `os.MkdirAll` — if you point an SFTPGo user root at
+`FTP_ROOT` you do not need to pre-create it.
 
 ### PRINT_ONLY_MODE (Windows Direct Printing)
 
 > ⚠️ **PRINT_ONLY_MODE = receive-only.** When this flag is `true`, the
 > background folder watcher that drives outbound faxing (`.sfc` files
-> dropped into `FTP_ROOT/synergyfaxq/`) is **not started**. Faxes can
+> dropped into the fax directory, `FTP_ROOT/synergyfaxq/` by default) is
+> **not started**. Faxes can
 > still be **received** via `POST /fax-receive`, but **sending** via
 > the HylaFax-style `.sfc` handoff will silently no-op — the `.sfc`
 > file will sit in the directory forever, nothing will be submitted to
@@ -288,7 +305,8 @@ fax-receipt integration (status emails, archiving, etc.). When
 the service hands the PDF straight to a Windows printer via SumatraPDF.
 
 > **Note:** even with `PRINT_ONLY_MODE=true`, the PDF is **still
-> written to disk first** (`FTP_ROOT/synergyfaxq/` by default), and
+> written to disk first** (the fax directory, `FTP_ROOT/synergyfaxq/` by
+> default), and
 > SumatraPDF prints it from that path. `FTP_ROOT` must still point at
 > a writable directory on the fax server — the service does not have
 > a "print-only, no disk" mode. If `FTP_ROOT` is a network share or
@@ -391,12 +409,42 @@ preview, and lets you browse rotated log files.
 View logs via Windows Event Viewer, the Servy Manager app, or by
 configuring stdout/stderr redirection in Servy.
 
+## Fax Directory
+
+The fax directory is the folder, relative to `FTP_ROOT`, where every fax
+artifact is written: received PDFs and `.recv` files, outbound `.sfc` / `.pdf`
+inputs, and the `.jobid` / `q*.sts` / `q*.done` / `q*.fail` status files. The
+outbound watcher and the cleanup sweeper both operate on this same directory.
+
+It defaults to `synergyfaxq` and is controlled by two `.env` variables:
+
+| `USE_FAX_DIR`         | `FAX_DIR`             | Directory used                    |
+| --------------------- | --------------------- | --------------------------------- |
+| unset / `false` / `0` | (ignored)             | `FTP_ROOT/synergyfaxq` (default)  |
+| `true` / `1`          | `outbox` or `/outbox` | `FTP_ROOT/outbox`                 |
+| `true` / `1`          | empty / unset         | `FTP_ROOT` (no subdirectory)      |
+
+Notes:
+
+- `USE_FAX_DIR` accepts `true` or `1`; anything else (including unset) keeps
+  the default. Leaving both variables out of `.env` preserves the original
+  behavior exactly.
+- The leading separator on `FAX_DIR` is optional — `outbox` and `/outbox` are
+  equivalent. Trailing separators are trimmed.
+- A value containing `..` is rejected: the service logs
+  `Invalid FAX_DIR ...` and exits at startup rather than writing outside
+  `FTP_ROOT`.
+- The resolved path is logged at startup as `Resolved fax directory: <path>`.
+- A non-empty directory is auto-created on first receive via `os.MkdirAll`, so
+  you do not need to pre-create it. The outbound watcher is still skipped if
+  the directory doesn't exist at startup.
+
 ## Outbound Sending (`.sfc` Handoff)
 
 When `PRINT_ONLY_MODE` is `false` (default — the only mode where this
-is wired up), the service runs a background watcher over
-`FTP_ROOT/synergyfaxq/` (or `FTP_ROOT/` if you've changed `FaxDir` to
-`""`). It implements a HylaFax-compatible send handoff:
+is wired up), the service runs a background watcher over the fax directory
+(`FTP_ROOT/synergyfaxq/` by default — see [Fax Directory](#fax-directory)).
+It implements a HylaFax-compatible send handoff:
 
 1. A client drops two files into the watched directory:
    - `{jobID}.sfc` — a 2-line text file: line 1 is the destination
@@ -418,6 +466,7 @@ is wired up), the service runs a background watcher over
 | Variable                | Required | Notes                                             |
 | ----------------------- | -------- | ------------------------------------------------- |
 | `FTP_ROOT`              | Yes      | Where `.sfc`/`.pdf` files are dropped & status files are written. |
+| `USE_FAX_DIR` / `FAX_DIR` | No     | Watched subdirectory under `FTP_ROOT` (default `synergyfaxq`). See [Fax Directory](#fax-directory). |
 | `FAX_NUMBER`            | Yes      | Caller-ID sent as `caller_number` on outbound.    |
 | `SEND_WEBHOOK_URL`      | Yes      | The upstream fax service endpoint (e.g. `http://provider.example/fax/send`). |
 | `SEND_WEBHOOK_USERNAME` | Yes      | HTTP Basic Auth username.                         |
@@ -451,8 +500,9 @@ encoded PDF in the `file_data` field, plus metadata: `uuid`, `cidnum`,
 `filename`, etc.).
 
 Behavior:
-- Saves the PDF to `FTP_ROOT/synergyfaxq/{baseName}{timestamp}.pdf`
-  (auto-creates the subdirectory).
+- Saves the PDF to the fax directory —
+  `FTP_ROOT/synergyfaxq/{baseName}{timestamp}.pdf` by default (see
+  [Fax Directory](#fax-directory)) — auto-creating the subdirectory.
 - If `PRINT_ONLY_MODE=false`: also writes a `.recv` metadata file
   alongside the PDF (see [`.recv` file format](#recv-file-format)).
 - If `PRINT_ONLY_MODE=true`: prints the PDF via SumatraPDF instead
@@ -479,7 +529,8 @@ outbound watcher that creates the job records isn't running.
 ## Fax Retention / Cleanup
 
 A background sweeper periodically removes old **received** faxes from
-`FTP_ROOT/synergyfaxq/` (or `FTP_ROOT/` if you've set `FaxDir=""`).
+the fax directory (`FTP_ROOT/synergyfaxq/` by default — see
+[Fax Directory](#fax-directory)).
 This applies to both `.pdf` and `.recv` files. **Outbound** files
 (`.sfc`, `q*.sts`, `q*.done`, `q*.fail`, `.jobid`) are not touched —
 their lifecycle is managed separately by the watcher.
@@ -568,6 +619,13 @@ Pushes to `master` and pull requests also build the packages, available under
   `SumatraPDF print failed: <reason>`. Most common cause is
   `PRINTER_NAME` not matching exactly (case-sensitive on Windows), or
   `SUMATRA_PDF_PATH` pointing at a path the service can't read.
+- **"Faxes land in the wrong folder"** — check the `Resolved fax directory:`
+  line in the startup log. `USE_FAX_DIR=true` with an empty `FAX_DIR` writes
+  straight into `FTP_ROOT`; `USE_FAX_DIR` unset/false always uses
+  `FTP_ROOT/synergyfaxq`. See [Fax Directory](#fax-directory).
+- **"Service exits at startup with `Invalid FAX_DIR`"** — `FAX_DIR` contains a
+  `..` segment, which is rejected so the service can't write outside
+  `FTP_ROOT`. Use a plain subdirectory name.
 - **"SFTPGo user can't see files"** — confirm each user's root
   directory in the SFTPGo admin UI is set to
   `/srv/sftpgo/synergyfax_ftp` (matches the `docker-compose.yml`
