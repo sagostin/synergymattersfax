@@ -38,6 +38,39 @@ const (
 // written directly to FTP_ROOT.
 var FaxDir = defaultFaxDir
 
+// storeStatusFiles controls whether the outbound status artifacts
+// (.jobid, q*.sts, q*.done, q*.fail) are written at all. Defaults to true
+// and is resolved once at startup from STORE_STATUS_FILES. When false,
+// nothing but PDFs, .recv files and client-dropped inputs (.sfc, .cmd)
+// ever appear in the fax directory, so downstream pollers of the status
+// files get nothing.
+var storeStatusFiles = true
+
+// errPdfNotReady is returned by submitFax when the PDF named by the .sfc
+// file is not on disk yet. Clients commonly drop the .sfc before the .pdf,
+// so this case must not fail or delete the job.
+var errPdfNotReady = errors.New("pdf not present yet")
+
+// faxDirMu serialises the outbound sweeper against the startup backlog
+// scan. The backlog scan uses a sibling {jobID}.jobid file as proof that a
+// job was already submitted; without this lock the sweeper could delete
+// that marker while the scan is deciding, and the job would be resubmitted.
+var faxDirMu sync.Mutex
+
+// faxDirPath joins the resolved fax directory with name.
+func faxDirPath(name string) string {
+	return filepath.Join(os.Getenv("FTP_ROOT")+FaxDir, name)
+}
+
+// writeStatusFile writes a status artifact, unless STORE_STATUS_FILES is
+// disabled. Returns nil (no-op) when disabled.
+func writeStatusFile(name, content string) error {
+	if !storeStatusFiles {
+		return nil
+	}
+	return createFile(faxDirPath(name), content)
+}
+
 // normalizeFaxDir turns a raw FAX_DIR value into the form that gets
 // appended to FTP_ROOT: either "" (write directly to FTP_ROOT) or
 // "/subdir" with a single leading separator and no trailing one.
@@ -205,25 +238,6 @@ type FaxSourceInfo struct {
 }
 
 // -------------------------------------
-// SENDING CODE STRUCTURES & CACHE
-// -------------------------------------
-
-// sfcFile holds details from an .sfc file.
-type sfcFile struct {
-	jobID     string
-	sfcFile   string
-	pdfFile   string
-	faxNumber string
-}
-
-// cache for SFC and PDF file info while matching pairs.
-var cache = struct {
-	sync.Mutex
-	sfc map[string]sfcFile // pdf filename -> sfcFile details
-	pdf map[string]string  // pdf filename -> local file path
-}{sfc: make(map[string]sfcFile), pdf: make(map[string]string)}
-
-// -------------------------------------
 // MAIN FUNCTION
 // -------------------------------------
 
@@ -252,6 +266,17 @@ func main() {
 		log.Printf("Fax directory override disabled (USE_FAX_DIR unset/false); using default %s", defaultFaxDir)
 	}
 	log.Printf("Resolved fax directory: %s", os.Getenv("FTP_ROOT")+FaxDir)
+
+	// Outbound status artifacts (.jobid, q*.sts, q*.done, q*.fail) are
+	// written by default. Set STORE_STATUS_FILES=false to suppress them
+	// entirely — nothing but PDFs, .recv files and client-dropped inputs
+	// then appear in the fax directory.
+	storeStatusFiles = getEnvBool("STORE_STATUS_FILES", true)
+	if storeStatusFiles {
+		log.Printf("Outbound status files enabled (STORE_STATUS_FILES unset/true)")
+	} else {
+		log.Printf("Outbound status files disabled (STORE_STATUS_FILES=false); .jobid/.sts/.done/.fail will not be written")
+	}
 
 	// Timezone for .recv timestamps. Checked here so a bad value fails at
 	// startup rather than when a fax arrives.
@@ -386,19 +411,22 @@ func main() {
 			}
 			faxRecordsMutex.Unlock()
 
+			// For outbound faxes, check if this notify corresponds to a job in our jobQueue.
+			matched := false
 			success := false
 			var jobQq jobQ
 
-			// For outbound faxes, check if this notify corresponds to a job in our jobQueue.
 			jobQueue.Lock()
 			for jobUUID, jobQf := range jobQueue.entries {
 				// Assuming that you can correlate based on the fax UUID or CallUUID,
 				// here we check if the notify's UUID matches.
 				if job.UUID == jobUUID { // Adjust matching logic as needed.
+					matched = true
+					jobQq = jobQf
+
 					// Based on the notify result, create .done or .fail.
 					if job.Result.Success {
 						success = true
-						jobQq = jobQf
 
 						// Remove job from queue since we've processed it.
 						delete(jobQueue.entries, jobUUID)
@@ -406,18 +434,26 @@ func main() {
 					}
 				}
 			}
-			if success {
+
+			switch {
+			case !matched:
+				// Nothing to correlate against (unknown UUID, or a notify that
+				// arrived after a restart — jobQueue is in-memory only). Write
+				// nothing: previously this produced q.sts / q.fail files with an
+				// empty job ID that nothing ever cleaned up.
+				log.Printf("Notify for job %s does not match any queued outbound job; no status files written", job.UUID)
+			case success:
 				log.Printf("Notify indicates fax completed for job %s", job.UUID)
 				createStsFile(jobQq.hylaJobID, "7", "0", "0", "success")
-				createFile(filepath.Join(os.Getenv("FTP_ROOT")+FaxDir, fmt.Sprintf("q%s.done", jobQq.hylaJobID)), "\r")
-				os.Remove(filepath.Join(os.Getenv("FTP_ROOT")+FaxDir, jobQq.sfcPath))
-				os.Remove(filepath.Join(os.Getenv("FTP_ROOT")+FaxDir, jobQq.pdfPath))
-			} else {
+				writeStatusFile(fmt.Sprintf("q%s.done", jobQq.hylaJobID), "\r")
+				os.Remove(jobQq.sfcPath)
+				os.Remove(jobQq.pdfPath)
+			default:
 				log.Printf("Notify indicates fax failed for job %s", job.UUID)
 				createStsFile(jobQq.hylaJobID, "3", "0", "0", "failed")
-				createFile(filepath.Join(os.Getenv("FTP_ROOT")+FaxDir, fmt.Sprintf("q%s.fail", jobQq.hylaJobID)), "\r")
-				os.Remove(filepath.Join(os.Getenv("FTP_ROOT")+FaxDir, jobQq.sfcPath))
-				os.Remove(filepath.Join(os.Getenv("FTP_ROOT")+FaxDir, jobQq.pdfPath))
+				writeStatusFile(fmt.Sprintf("q%s.fail", jobQq.hylaJobID), "\r")
+				os.Remove(jobQq.sfcPath)
+				os.Remove(jobQq.pdfPath)
 			}
 
 			jobQueue.Unlock()
@@ -466,6 +502,32 @@ func main() {
 		log.Printf("Fax cleanup disabled (FAX_RETENTION_HOURS=0); received PDFs will accumulate indefinitely")
 	}
 
+	// Background cleanup of outbound artifacts (.sfc, .cmd, .jobid,
+	// q*.sts, q*.done, q*.fail, *.bad). Controlled by
+	// OUTBOUND_RETENTION_HOURS (default 0 = disabled) and the same
+	// FAX_CLEANUP_INTERVAL_MINUTES. Disabled by default so downstream
+	// pollers of the status files keep them indefinitely; set it to a
+	// window longer than your pollers' read interval.
+	outboundRetentionHours := 0
+	if v := os.Getenv("OUTBOUND_RETENTION_HOURS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			outboundRetentionHours = n
+		}
+	}
+	if outboundRetentionHours > 0 {
+		go cleanupOldFiles(
+			os.Getenv("FTP_ROOT")+FaxDir,
+			time.Duration(outboundRetentionHours)*time.Hour,
+			time.Duration(cleanupIntervalMin)*time.Minute,
+			isOutboundArtifact,
+			inFlightJobFile,
+			" (outbound)",
+			&faxDirMu,
+		)
+	} else {
+		log.Printf("Outbound cleanup disabled (OUTBOUND_RETENTION_HOURS=0); .sfc/.cmd/.jobid/q*.sts/q*.done/q*.fail/*.bad will accumulate indefinitely")
+	}
+
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8080"
@@ -495,7 +557,10 @@ func printPdfWithSumatraPDF(pdfPath string) error {
 }
 
 func createStsFile(jobID, state, npages, totpages, status string) error {
-	stsFilePath := filepath.Join(os.Getenv("FTP_ROOT")+FaxDir, fmt.Sprintf("q%s.sts", jobID))
+	if !storeStatusFiles {
+		return nil
+	}
+	stsFilePath := faxDirPath(fmt.Sprintf("q%s.sts", jobID))
 
 	// Open (or create) the file in read-write mode.
 	file, err := os.OpenFile(stsFilePath, os.O_RDWR|os.O_CREATE, 0660)
@@ -574,23 +639,56 @@ func createStsFile(jobID, state, npages, totpages, status string) error {
 	return nil
 }
 
+// watchRetryInterval is how often the watcher re-checks for a fax
+// directory that does not exist yet.
+const watchRetryInterval = 30 * time.Second
+
+// attachWatcher creates an fsnotify watcher on dir, retrying until it
+// succeeds. Attaching is done under faxDirMu so a sweeper cannot delete
+// entries mid-attach (on kqueue-backed fsnotify that surfaces as an lstat
+// error and used to be fatal). A failure is never fatal: the service keeps
+// running and retries.
+func attachWatcher(dir string) *fsnotify.Watcher {
+	for {
+		watcher, err := fsnotify.NewWatcher()
+		if err != nil {
+			log.Printf("Error creating watcher: %v; retrying in %s", err, watchRetryInterval)
+			time.Sleep(watchRetryInterval)
+			continue
+		}
+
+		faxDirMu.Lock()
+		err = watcher.Add(dir)
+		faxDirMu.Unlock()
+
+		if err != nil {
+			watcher.Close()
+			log.Printf("Error adding directory to watcher: %v; retrying in %s", err, watchRetryInterval)
+			time.Sleep(watchRetryInterval)
+			continue
+		}
+		return watcher
+	}
+}
+
 func watchFaxFolder(dir string) {
 	if _, err := os.Stat(dir); os.IsNotExist(err) {
-		log.Printf("Directory does not exist, skipping watcher: %s", dir)
-		return
+		log.Printf("Directory does not exist yet, retrying every %s: %s", watchRetryInterval, dir)
+		for {
+			time.Sleep(watchRetryInterval)
+			if _, err := os.Stat(dir); err == nil {
+				break
+			}
+		}
+		log.Printf("Directory now exists: %s", dir)
 	}
-	watcher, err := fsnotify.NewWatcher()
-	if err != nil {
-		log.Fatalf("Error creating watcher: %v", err)
-	}
+
+	watcher := attachWatcher(dir)
 	defer watcher.Close()
 
-	err = watcher.Add(dir)
-	if err != nil {
-		log.Fatalf("Error adding directory to watcher: %v", err)
-	}
-
 	log.Printf("Watching directory: %s", dir)
+
+	processBacklog(dir)
 
 	for {
 		select {
@@ -607,6 +705,55 @@ func watchFaxFolder(dir string) {
 			}
 			log.Printf("Watcher error: %v", err)
 		}
+	}
+}
+
+// processBacklog handles files that were already in the fax directory when
+// the watcher attached (e.g. dropped while the service was down, or before
+// the directory existed). .cmd files are always removed. An .sfc is only
+// submitted when no sibling {jobID}.jobid exists: the .jobid file is
+// written before the upstream POST, so its absence proves the job never
+// reached the fax service and resubmitting cannot double-send. With
+// STORE_STATUS_FILES disabled there is no .jobid marker to test against,
+// so .sfc files are left untouched.
+func processBacklog(dir string) {
+	faxDirMu.Lock()
+	defer faxDirMu.Unlock()
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		log.Printf("Backlog: failed to read directory %s: %v", dir, err)
+		return
+	}
+
+	pendingSfc := 0
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		ext := strings.ToLower(filepath.Ext(name))
+		switch ext {
+		case ".cmd":
+			log.Printf("Backlog: removing .cmd file: %s", filepath.Join(dir, name))
+			os.Remove(filepath.Join(dir, name))
+		case ".sfc":
+			if !storeStatusFiles {
+				pendingSfc++
+				continue
+			}
+			jobID := strings.TrimSuffix(name, filepath.Ext(name))
+			if _, err := os.Stat(filepath.Join(dir, jobID+".jobid")); err == nil {
+				log.Printf("Backlog: skipping %s (%s.jobid exists, so this job was already submitted)", name, jobID)
+				continue
+			}
+			log.Printf("Backlog: processing previously unprocessed .sfc file: %s", name)
+			processFile(filepath.Join(dir, name))
+		}
+	}
+
+	if pendingSfc > 0 {
+		log.Printf("Backlog: left %d .sfc file(s) untouched (STORE_STATUS_FILES=false, so no .jobid marker exists to prove they were never submitted)", pendingSfc)
 	}
 }
 
@@ -627,6 +774,18 @@ func processFile(filePath string) {
 	}
 }
 
+// quarantineSfcFile renames an .sfc file to .bad so the watcher stops
+// re-processing it on every subsequent write event. The file is kept for
+// debugging and is swept by OUTBOUND_RETENTION_HOURS when that is enabled.
+func quarantineSfcFile(filePath, reason string) {
+	badPath := strings.TrimSuffix(filePath, filepath.Ext(filePath)) + ".bad"
+	if err := os.Rename(filePath, badPath); err != nil {
+		log.Printf("Failed to rename malformed .sfc file (%s) %s -> %s: %v", reason, filePath, badPath, err)
+		return
+	}
+	log.Printf("Renamed malformed .sfc file (%s): %s -> %s", reason, filePath, badPath)
+}
+
 func handleSfcFile(filePath string) {
 	if _, err := os.Stat(filePath); os.IsNotExist(err) {
 		return
@@ -634,6 +793,7 @@ func handleSfcFile(filePath string) {
 	content, err := os.ReadFile(filePath)
 	if err != nil {
 		log.Printf("Error reading SFC file: %v", err)
+		quarantineSfcFile(filePath, "unreadable")
 		return
 	}
 	log.Printf("SFC Content: %s", string(content))
@@ -641,25 +801,24 @@ func handleSfcFile(filePath string) {
 	lines := strings.Split(string(content), "\n")
 	if len(lines) < 2 {
 		log.Printf("Invalid SFC file format (len = %d): %s - content: %s", len(lines), filePath, string(content))
+		quarantineSfcFile(filePath, "invalid format")
 		return
 	}
 
-	faxNumber := strings.ReplaceAll(lines[0], "\r", "")
-	pdfFile := strings.ReplaceAll(lines[1], "\r", "")
+	faxNumber := strings.TrimSpace(strings.ReplaceAll(lines[0], "\r", ""))
+	pdfFile := strings.TrimSpace(strings.ReplaceAll(lines[1], "\r", ""))
+	if faxNumber == "" || pdfFile == "" {
+		log.Printf("Invalid SFC file (empty fax number or PDF filename): %s - content: %s", filePath, string(content))
+		quarantineSfcFile(filePath, "invalid format")
+		return
+	}
 	log.Printf("SFC file processed: FaxNumber=%s, PDFFile=%s", faxNumber, pdfFile)
 
-	cache.Lock()
-	defer cache.Unlock()
-	fax, err := submitFax(faxNumber, pdfFile, filepath.Join(os.Getenv("FTP_ROOT")+FaxDir, pdfFile), filepath.Base(filePath))
-	if err != nil {
-		log.Printf("Unable to send fax: %s", err)
+	if _, err := submitFax(faxNumber, pdfFile, faxDirPath(pdfFile), filepath.Base(filePath)); err != nil {
+		if !errors.Is(err, errPdfNotReady) {
+			log.Printf("Unable to send fax: %s", err)
+		}
 		return
-	}
-	cache.sfc[fax] = sfcFile{
-		jobID:     fax,
-		sfcFile:   filePath,
-		pdfFile:   pdfFile,
-		faxNumber: faxNumber,
 	}
 }
 
@@ -669,22 +828,45 @@ type OutboundResponse struct {
 	Message string `json:"message"`
 }
 
+// failOutboundJob records a failed outbound submission: writes
+// q{hylaJobID}.fail (unless STORE_STATUS_FILES is disabled) and removes the
+// .sfc and the input .pdf so they don't linger in the fax directory.
+func failOutboundJob(hylaJobID, sfcFileName, pdfFile, reason string) {
+	log.Printf("Outbound job %s failed: %s", hylaJobID, reason)
+	if err := writeStatusFile(fmt.Sprintf("q%s.fail", hylaJobID), "\r"); err != nil {
+		log.Printf("Error creating .fail file: %v", err)
+	}
+	os.Remove(faxDirPath(sfcFileName))
+	os.Remove(faxDirPath(pdfFile))
+}
+
 // submitFax sends the fax via an HTTP POST multipart/form-data request and returns the submitted job UUID.
-// If the POST fails (or returns a non-200 response), a .fail file is created immediately.
+// Every failure path records a .fail file and removes the .sfc and input .pdf.
 func submitFax(faxNumber, pdfFile, pdfPath, sfcFileName string) (string, error) {
 	jobID := strings.TrimSuffix(sfcFileName, ".sfc")
 	hylaJobID := generateJobID() // e.g. "12345678"
 
-	// Create a .jobid file with the generated Hylafax job ID.
-	err := createFile(filepath.Join(os.Getenv("FTP_ROOT")+FaxDir, fmt.Sprintf("%s.jobid", jobID)), hylaJobID+"\r")
-	if err != nil {
+	// Create a .jobid file with the generated Hylafax job ID. Written before
+	// the POST so the startup backlog scan can tell an unsubmitted .sfc from
+	// one that already reached the fax service.
+	if err := writeStatusFile(fmt.Sprintf("%s.jobid", jobID), hylaJobID+"\r"); err != nil {
 		log.Printf("Error creating .jobid file: %v", err)
 		// Continue even if file creation fails.
 	}
 
 	fileData, err := os.ReadFile(pdfPath)
 	if err != nil {
+		if os.IsNotExist(err) {
+			// The client may drop the .sfc before the .pdf. Leave both files
+			// in place and drop the .jobid marker written above, so the job
+			// stays retryable (next write of the .sfc, or the startup
+			// backlog scan) instead of being failed and deleted.
+			os.Remove(faxDirPath(fmt.Sprintf("%s.jobid", jobID)))
+			log.Printf("PDF %s not present yet for %s; leaving the job in place for retry", pdfPath, sfcFileName)
+			return "", errPdfNotReady
+		}
 		log.Printf("Error reading PDF file: %v", err)
+		failOutboundJob(hylaJobID, sfcFileName, pdfFile, fmt.Sprintf("cannot read PDF: %v", err))
 		return "", err
 	}
 
@@ -693,17 +875,21 @@ func submitFax(faxNumber, pdfFile, pdfPath, sfcFileName string) (string, error) 
 	writer := multipart.NewWriter(&b)
 	// Write form fields.
 	if err := writer.WriteField("callee_number", faxNumber); err != nil {
+		failOutboundJob(hylaJobID, sfcFileName, pdfFile, fmt.Sprintf("cannot write callee_number: %v", err))
 		return "", err
 	}
 	if err := writer.WriteField("caller_number", os.Getenv("FAX_NUMBER")); err != nil {
+		failOutboundJob(hylaJobID, sfcFileName, pdfFile, fmt.Sprintf("cannot write caller_number: %v", err))
 		return "", err
 	}
 	// Create the file field.
 	part, err := writer.CreateFormFile("file", pdfFile)
 	if err != nil {
+		failOutboundJob(hylaJobID, sfcFileName, pdfFile, fmt.Sprintf("cannot create form file: %v", err))
 		return "", err
 	}
 	if _, err := part.Write(fileData); err != nil {
+		failOutboundJob(hylaJobID, sfcFileName, pdfFile, fmt.Sprintf("cannot write file data: %v", err))
 		return "", err
 	}
 	writer.Close()
@@ -712,8 +898,7 @@ func submitFax(faxNumber, pdfFile, pdfPath, sfcFileName string) (string, error) 
 	postURL := os.Getenv("SEND_WEBHOOK_URL")
 	req, err := http.NewRequest("POST", postURL, &b)
 	if err != nil {
-		createFile(filepath.Join(os.Getenv("FTP_ROOT")+FaxDir, fmt.Sprintf("q%s.fail", hylaJobID)), "\r")
-		log.Printf("Error creating POST request: %v", err)
+		failOutboundJob(hylaJobID, sfcFileName, pdfFile, fmt.Sprintf("cannot create POST request: %v", err))
 		return "", err
 	}
 	// Set Basic Auth using credentials from environment variables.
@@ -723,17 +908,14 @@ func submitFax(faxNumber, pdfFile, pdfPath, sfcFileName string) (string, error) 
 	client := &http.Client{}
 	resp, err := client.Do(req)
 	if err != nil {
-		log.Printf("Error sending POST request: %v \n %s", err, req.Body)
-		// Create the .fail file immediately if the send fails.
-		createFile(filepath.Join(os.Getenv("FTP_ROOT")+FaxDir, fmt.Sprintf("q%s.fail", hylaJobID)), "\r")
-		os.Remove(filepath.Join(os.Getenv("FTP_ROOT")+FaxDir, sfcFileName))
-		os.Remove(filepath.Join(os.Getenv("FTP_ROOT")+FaxDir, pdfFile))
+		failOutboundJob(hylaJobID, sfcFileName, pdfFile, fmt.Sprintf("POST request failed: %v", err))
 		return "", err
 	}
 	defer resp.Body.Close()
 
 	// Create a .sts file to indicate the fax has been sent.
 	if err := createStsFile(hylaJobID, "3", "0", "0", "Sent to WebHook"); err != nil {
+		failOutboundJob(hylaJobID, sfcFileName, pdfFile, fmt.Sprintf("cannot write .sts file: %v", err))
 		return "", err
 	}
 
@@ -741,29 +923,29 @@ func submitFax(faxNumber, pdfFile, pdfPath, sfcFileName string) (string, error) 
 	bodyBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
 		log.Printf("Error reading response body: %v", err)
+		failOutboundJob(hylaJobID, sfcFileName, pdfFile, fmt.Sprintf("cannot read response body: %v", err))
 		return "", err
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		log.Printf("POST request failed with status: %s \n %s", resp.Status, bodyBytes)
-		createFile(filepath.Join(os.Getenv("FTP_ROOT")+FaxDir, fmt.Sprintf("q%s.fail", hylaJobID)), "\r")
-		os.Remove(filepath.Join(os.Getenv("FTP_ROOT")+FaxDir, sfcFileName))
-		os.Remove(filepath.Join(os.Getenv("FTP_ROOT")+FaxDir, pdfFile))
+		failOutboundJob(hylaJobID, sfcFileName, pdfFile, fmt.Sprintf("fax submission failed with status: %s", resp.Status))
 		return "", fmt.Errorf("fax submission failed with status: %s", resp.Status)
 	}
 	var outResp OutboundResponse
 	if err := json.Unmarshal(bodyBytes, &outResp); err != nil {
 		log.Printf("Error decoding response JSON: %v \n %s", err, bodyBytes)
+		failOutboundJob(hylaJobID, sfcFileName, pdfFile, fmt.Sprintf("cannot decode response JSON: %v", err))
 		return "", err
 	}
 
 	// For outbound faxes, add the job to the queue for later notify updates.
-	addFaxJob(outResp.JobUUID, jobID, hylaJobID, pdfPath, filepath.Join(os.Getenv("FTP_ROOT")+FaxDir, sfcFileName))
+	addFaxJob(outResp.JobUUID, jobID, hylaJobID, pdfPath, faxDirPath(sfcFileName))
 	log.Printf("Fax submitted successfully: FaxNumber=%s, PDFFile=%s, JobID=%s, Returned Job UUID=%s",
 		faxNumber, pdfFile, jobID, outResp.JobUUID)
 
-	os.Remove(filepath.Join(os.Getenv("FTP_ROOT")+FaxDir, sfcFileName))
-	os.Remove(filepath.Join(os.Getenv("FTP_ROOT")+FaxDir, pdfFile))
+	os.Remove(faxDirPath(sfcFileName))
+	os.Remove(faxDirPath(pdfFile))
 
 	return outResp.JobUUID, nil
 }
@@ -810,6 +992,60 @@ func generateJobID() string {
 	return id
 }
 
+// isInboundArtifact reports whether a file in the fax directory is a
+// received-fax artifact (.pdf / .recv) handled by the inbound sweeper.
+func isInboundArtifact(lowerName string) bool {
+	return strings.HasSuffix(lowerName, ".pdf") || strings.HasSuffix(lowerName, ".recv")
+}
+
+// isOutboundArtifact reports whether a file in the fax directory is an
+// outbound artifact: client-dropped inputs (.sfc, .cmd), status files
+// (.jobid, q*.sts, q*.done, q*.fail) and quarantined malformed .sfc files
+// (*.bad).
+func isOutboundArtifact(lowerName string) bool {
+	for _, ext := range []string{".sfc", ".cmd", ".jobid", ".sts", ".done", ".fail", ".bad"} {
+		if strings.HasSuffix(lowerName, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+// inFlightJobFile reports whether a status file belongs to an outbound job
+// that is still waiting for its /fax-notify callback, so the outbound
+// sweeper leaves it alone.
+func inFlightJobFile(name string) bool {
+	base := filepath.Base(name)
+	ext := filepath.Ext(base)
+
+	jobQueue.Lock()
+	defer jobQueue.Unlock()
+
+	if strings.HasPrefix(base, "q") {
+		// q{hylafaxJobID}.sts / .done / .fail
+		id := strings.TrimSuffix(strings.TrimPrefix(base, "q"), ext)
+		for _, entry := range jobQueue.entries {
+			if entry.hylaJobID == id {
+				return true
+			}
+		}
+		return false
+	}
+
+	if ext == ".jobid" {
+		// {synergyJobID}.jobid — the queue stores the .sfc path, whose base
+		// name is the synergy job ID.
+		jobID := strings.TrimSuffix(base, ext)
+		for _, entry := range jobQueue.entries {
+			if strings.TrimSuffix(filepath.Base(entry.sfcPath), ".sfc") == jobID {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 // cleanupOldFaxes periodically deletes received `.pdf` and `.recv` files
 // in `dir` whose modification time is older than `retention`. Runs once
 // on startup, then every `interval`. In PRINT_ONLY_MODE, files have
@@ -819,18 +1055,30 @@ func generateJobID() string {
 // printed or read by a downstream tool) fail to delete and are retried
 // on the next sweep.
 func cleanupOldFaxes(dir string, retention, interval time.Duration) {
+	cleanupOldFiles(dir, retention, interval, isInboundArtifact, nil, "", nil)
+}
+
+// cleanupOldFiles is the shared sweeper behind cleanupOldFaxes and the
+// outbound sweeper. `match` selects which files are eligible, `protected`
+// (optional) vetoes individual files, and `label` distinguishes the two
+// sweepers in the log.
+func cleanupOldFiles(dir string, retention, interval time.Duration, match func(string) bool, protected func(string) bool, label string, lock *sync.Mutex) {
 	if _, err := os.Stat(dir); os.IsNotExist(err) {
-		log.Printf("Cleanup: directory %s does not exist; sweeper exiting", dir)
+		log.Printf("Cleanup%s: directory %s does not exist; sweeper exiting", label, dir)
 		return
 	}
 
-	log.Printf("Cleanup: sweeping %s every %s, removing files older than %s", dir, interval, retention)
+	log.Printf("Cleanup%s: sweeping %s every %s, removing files older than %s", label, dir, interval, retention)
 
 	runOnce := func() {
+		if lock != nil {
+			lock.Lock()
+			defer lock.Unlock()
+		}
 		cutoff := time.Now().Add(-retention)
 		entries, err := os.ReadDir(dir)
 		if err != nil {
-			log.Printf("Cleanup: failed to read directory %s: %v", dir, err)
+			log.Printf("Cleanup%s: failed to read directory %s: %v", label, dir, err)
 			return
 		}
 		removed := 0
@@ -839,7 +1087,10 @@ func cleanupOldFaxes(dir string, retention, interval time.Duration) {
 				continue
 			}
 			name := strings.ToLower(entry.Name())
-			if !strings.HasSuffix(name, ".pdf") && !strings.HasSuffix(name, ".recv") {
+			if !match(name) {
+				continue
+			}
+			if protected != nil && protected(entry.Name()) {
 				continue
 			}
 			info, err := entry.Info()
@@ -851,15 +1102,15 @@ func cleanupOldFaxes(dir string, retention, interval time.Duration) {
 			}
 			fullPath := filepath.Join(dir, entry.Name())
 			if err := os.Remove(fullPath); err != nil {
-				log.Printf("Cleanup: failed to remove %s: %v", fullPath, err)
+				log.Printf("Cleanup%s: failed to remove %s: %v", label, fullPath, err)
 				continue
 			}
-			log.Printf("Cleanup: removed %s (mtime %s, cutoff %s)",
-				fullPath, info.ModTime().Format(time.RFC3339), cutoff.Format(time.RFC3339))
+			log.Printf("Cleanup%s: removed %s (mtime %s, cutoff %s)",
+				label, fullPath, info.ModTime().Format(time.RFC3339), cutoff.Format(time.RFC3339))
 			removed++
 		}
 		if removed > 0 {
-			log.Printf("Cleanup: removed %d file(s) from %s", removed, dir)
+			log.Printf("Cleanup%s: removed %d file(s) from %s", label, removed, dir)
 		}
 	}
 

@@ -83,7 +83,9 @@ PORT=8080
 SUMATRA_PDF_PATH=./SumatraPDF.exe   # Windows-only; ignored on Linux
 PRINT_ONLY_MODE=false               # Windows-only; harmless no-op on Linux
 FAX_RETENTION_HOURS=24              # 0 disables cleanup; received PDFs accumulate forever otherwise
-FAX_CLEANUP_INTERVAL_MINUTES=60     # How often the cleanup sweeper runs
+FAX_CLEANUP_INTERVAL_MINUTES=60     # How often the cleanup sweepers run
+STORE_STATUS_FILES=true             # false = write no .jobid / q*.sts / q*.done / q*.fail
+OUTBOUND_RETENTION_HOURS=0          # 0 = keep outbound artifacts forever; >0 sweeps .sfc/.cmd/.jobid/q*.sts/q*.done/q*.fail/*.bad
 FAX_TIMEZONE=America/Vancouver      # Timezone for .recv timestamps; "Local" uses the server's
 ```
 
@@ -140,8 +142,8 @@ On Windows, you can run the fax service without Docker/SFTPGo. The FTP portion i
 2. Copy `sample.env` to `.env` and edit it (see [Configuration](#configuration)).
 3. If you need outbound faxing, create the fax directory inside
    `FTP_ROOT` before starting the service (`synergyfaxq` by default — see
-   [Fax Directory](#fax-directory)). The outbound watcher is skipped
-   if that folder doesn't exist at startup.
+   [Fax Directory](#fax-directory)). If it doesn't exist yet, the outbound
+   watcher retries every 30 seconds until it does.
 
 To update, stop the service, extract the new zip over the old files, and
 start it again. The zip never contains a `.env`, so your config is kept.
@@ -179,6 +181,8 @@ PRINT_ONLY_MODE=false
 PRINTER_NAME=Your Printer Name Here
 FAX_RETENTION_HOURS=24
 FAX_CLEANUP_INTERVAL_MINUTES=60
+STORE_STATUS_FILES=true
+OUTBOUND_RETENTION_HOURS=0
 FAX_TIMEZONE=America/Vancouver
 ```
 
@@ -436,8 +440,8 @@ Notes:
   `FTP_ROOT`.
 - The resolved path is logged at startup as `Resolved fax directory: <path>`.
 - A non-empty directory is auto-created on first receive via `os.MkdirAll`, so
-  you do not need to pre-create it. The outbound watcher is still skipped if
-  the directory doesn't exist at startup.
+  you do not need to pre-create it. The outbound watcher retries every 30
+  seconds until the directory exists.
 
 ## Outbound Sending (`.sfc` Handoff)
 
@@ -461,6 +465,50 @@ It implements a HylaFax-compatible send handoff:
    and removes the `.sfc` and `.pdf`. On failure it writes
    `q{jobID}.fail` and removes the input files.
 
+### Failure handling
+
+Every genuine failure records the job and cleans up its inputs, so a failed
+submission never leaves an orphaned `.sfc` / `.pdf` behind:
+
+- Any error in `submitFax` (unreadable PDF, malformed request, transport
+  error, non-200 response, undecodable JSON, unwritable `.sts`) writes
+  `q{jobID}.fail` and removes the `.sfc` and the input `.pdf`.
+- A `.sfc` that can't be read, that has fewer than 2 lines, or whose fax
+  number / PDF filename is blank, is renamed to `{jobID}.bad` so the watcher
+  stops re-processing it on every write. It is kept for debugging and swept
+  by `OUTBOUND_RETENTION_HOURS` when that is enabled.
+- `POST /fax-notify` for a UUID that isn't in the in-memory job queue
+  (unknown job, or a notify that arrives after a restart) writes **no**
+  files and logs the UUID. Previously it produced `q.sts` / `q.fail`
+  with an empty job ID, which nothing ever cleaned up.
+
+#### PDF not on disk yet
+
+Clients commonly drop the `.sfc` before the `.pdf`. That case is treated as
+*not ready*, not as a failure: the service logs
+`PDF ... not present yet ...`, writes **no** `.fail`, deletes nothing, and
+removes the `.jobid` marker it had just written so the job stays retryable.
+It is picked up on the next write of the `.sfc`, or by the startup backlog
+scan after a restart. A PDF that exists but can't be read (permissions, for
+example) is a genuine failure and does write `.fail`.
+
+### Watcher startup behavior
+
+- If the fax directory doesn't exist at startup, the watcher retries every
+  30 seconds instead of giving up permanently.
+- Attaching is retried too, and never fatal — a transient `fsnotify` error
+  (e.g. a sweeper deleting an entry mid-attach) no longer exits the service.
+- Once attached, it scans the directory once for a backlog: `.cmd` files
+  are removed, and an `.sfc` is submitted **only** when no sibling
+  `{jobID}.jobid` exists. The `.jobid` file is written before the upstream
+  POST, so its absence proves the job never reached the fax service and
+  resubmitting can't double-send. With `STORE_STATUS_FILES=false` there is
+  no `.jobid` marker to test against, so `.sfc` files are left untouched
+  and the pending count is logged.
+- The backlog scan and the outbound sweeper are serialised, so the sweeper
+  can never delete a `.jobid` marker while the scan is deciding whether to
+  resubmit.
+
 ### Required env vars for outbound
 
 | Variable                | Required | Notes                                             |
@@ -472,15 +520,27 @@ It implements a HylaFax-compatible send handoff:
 | `SEND_WEBHOOK_USERNAME` | Yes      | HTTP Basic Auth username.                         |
 | `SEND_WEBHOOK_PASSWORD` | Yes      | HTTP Basic Auth password.                         |
 | `PRINT_ONLY_MODE`       | Yes (must be `false`) | Disables this entire watcher.               |
+| `STORE_STATUS_FILES`    | No       | `false` suppresses all status files (see below). Default `true`. |
+| `OUTBOUND_RETENTION_HOURS` | No    | Sweeps outbound artifacts. `0` (default) = never. |
 
 ### Status file lifecycle
 
 | File                  | When written                                | Content            |
 | --------------------- | ------------------------------------------- | ------------------ |
-| `{jobID}.jobid`       | After `.sfc` is consumed                    | Hylafax job ID + `\r` |
+| `{jobID}.jobid`       | After `.sfc` is consumed, before the POST   | Hylafax job ID + `\r` |
 | `q{jobID}.sts`        | After upstream POST returns / on notify     | Status code + text |
 | `q{jobID}.done`       | On successful completion (notify confirms)  | `\r`               |
-| `q{jobID}.fail`       | On upstream POST failure / failed notify    | `\r`               |
+| `q{jobID}.fail`       | On any submission failure / failed notify   | `\r`               |
+| `{jobID}.bad`         | Malformed / unreadable `.sfc` is quarantined | original content  |
+
+#### `STORE_STATUS_FILES`
+
+Set `STORE_STATUS_FILES=false` to write **none** of `.jobid`, `q*.sts`,
+`q*.done`, `q*.fail`. Downstream pollers of those files then get nothing —
+only PDFs, `.recv` files and client-dropped inputs (`.sfc`, `.cmd`)
+appear in the fax directory, so the inbound retention sweeper plus
+`OUTBOUND_RETENTION_HOURS` cover everything that can accumulate. Input
+cleanup still happens normally; only the status artifacts are suppressed.
 
 If you want outbound sending on Windows, leave `PRINT_ONLY_MODE=false`
 — see the warning at the top of the **PRINT_ONLY_MODE** section.
@@ -522,25 +582,46 @@ Behavior:
   original `.sfc` and `.pdf`.
 - On failure: writes `q{jobID}.sts` + `q{jobID}.fail`, removes the
   original `.sfc` and `.pdf`.
+- For a UUID that matches no queued outbound job (unknown job, or a
+  notify that arrives after a restart — the queue is in-memory only):
+  writes nothing and logs the UUID.
+- Writes no status files at all when `STORE_STATUS_FILES=false`.
 
 This endpoint is a **no-op** when `PRINT_ONLY_MODE=true` because the
 outbound watcher that creates the job records isn't running.
 
 ## Fax Retention / Cleanup
 
-A background sweeper periodically removes old **received** faxes from
-the fax directory (`FTP_ROOT/synergyfaxq/` by default — see
-[Fax Directory](#fax-directory)).
-This applies to both `.pdf` and `.recv` files. **Outbound** files
-(`.sfc`, `q*.sts`, `q*.done`, `q*.fail`, `.jobid`) are not touched —
-their lifecycle is managed separately by the watcher.
+Two independent sweepers run over the fax directory
+(`FTP_ROOT/synergyfaxq/` by default — see [Fax Directory](#fax-directory)):
+
+| Sweeper | Covers | Controlled by | Default |
+| ------- | ------ | ------------- | ------- |
+| Inbound | `.pdf`, `.recv` (received faxes) | `FAX_RETENTION_HOURS` | `24` hours |
+| Outbound | `.sfc`, `.cmd`, `.jobid`, `q*.sts`, `q*.done`, `q*.fail`, `*.bad` | `OUTBOUND_RETENTION_HOURS` | `0` (disabled) |
+
+Both run once on startup and then every `FAX_CLEANUP_INTERVAL_MINUTES`,
+and both delete by modification time (`mtime`).
+
+The outbound sweeper **skips files belonging to jobs still waiting for their
+`/fax-notify` callback** — `q{jobID}.sts` / `.done` / `.fail` and the
+`{jobID}.jobid` marker — so an in-flight job never loses its status files
+mid-flight, and a restart can't mistake it for an unsubmitted one.
+
+> ⚠️ `OUTBOUND_RETENTION_HOURS` defaults to `0` (never sweep) because
+> downstream tools poll the status files. If you enable it, set a window
+> **longer than your pollers' read interval**, or they will miss statuses.
+> If nothing polls them, either set `STORE_STATUS_FILES=false` (no status
+> artifacts are created at all) or enable a retention window.
 
 ### Configuration
 
 | Variable                     | Default | Notes                                                              |
 | ---------------------------- | ------- | ------------------------------------------------------------------ |
-| `FAX_RETENTION_HOURS`        | `24`    | Files older than this are deleted. Set to `0` to disable entirely. |
-| `FAX_CLEANUP_INTERVAL_MINUTES` | `60`  | How often the sweeper runs (and once on startup).                  |
+| `FAX_RETENTION_HOURS`        | `24`    | Inbound `.pdf` / `.recv` older than this are deleted. Set to `0` to disable entirely. |
+| `OUTBOUND_RETENTION_HOURS`   | `0`     | Outbound artifacts older than this are deleted. `0` = disabled.    |
+| `FAX_CLEANUP_INTERVAL_MINUTES` | `60`  | How often both sweepers run (and once on startup).                  |
+| `STORE_STATUS_FILES`         | `true`  | `false` means no outbound status files exist to retain.            |
 
 ### How the timer relates to printing
 
@@ -561,11 +642,14 @@ The sweeper uses each file's modification time (`mtime`):
 - Locked files (currently being printed, or being read by a downstream
   tool that opened the `.recv`) fail to delete silently and are
   retried on the next sweep — there's no separate retry queue.
-- `FAX_RETENTION_HOURS=0` disables the sweeper entirely; received
+- `FAX_RETENTION_HOURS=0` disables the inbound sweeper entirely; received
   PDFs will then accumulate forever (a warning is logged on startup).
-- The sweeper does not look at the `.recv` file's content — it only
-  uses mtime. If you manually touch/rewrite a file and want it
-  retained, set its mtime back manually.
+- `OUTBOUND_RETENTION_HOURS=0` (the default) disables the outbound
+  sweeper; `.sfc`, `.cmd`, `.jobid`, `q*.sts`, `q*.done`, `q*.fail` and
+  `*.bad` then accumulate forever (a warning is logged on startup).
+- The sweepers do not look at file content — they only use mtime. If you
+  manually touch/rewrite a file and want it retained, set its mtime back
+  manually.
 - The retention clock is wall-clock based, not based on the receipt
   notification — clock skew on the fax server affects deletion timing.
 
@@ -626,6 +710,25 @@ Pushes to `master` and pull requests also build the packages, available under
 - **"Service exits at startup with `Invalid FAX_DIR`"** — `FAX_DIR` contains a
   `..` segment, which is rejected so the service can't write outside
   `FTP_ROOT`. Use a plain subdirectory name.
+- **"No `.jobid` / `q*.sts` / `q*.done` / `q*.fail` files appear"** —
+  `STORE_STATUS_FILES=false`. Set it to `true` (or remove it) if downstream
+  tools poll those files.
+- **"Outbound status files pile up forever"** — `OUTBOUND_RETENTION_HOURS=0`
+  (the default) keeps them indefinitely so pollers don't miss statuses. Set a
+  window longer than your pollers' read interval, or set
+  `STORE_STATUS_FILES=false` if nothing polls them.
+- **"`.bad` files appear in the fax directory"** — an `.sfc` was unreadable or
+  had fewer than 2 lines and was quarantined so the watcher stops
+  re-processing it. Inspect the contents, and let `OUTBOUND_RETENTION_HOURS`
+  sweep them.
+- **"A leftover `.sfc` wasn't sent after a restart"** — the startup backlog
+  scan only submits `.sfc` files with no sibling `{jobID}.jobid` (proof they
+  never reached the fax service). With `STORE_STATUS_FILES=false` there's no
+  marker to test, so leftovers are left alone and only logged.
+- **"Notify produced no status files"** — the UUID didn't match any queued
+  outbound job (unknown job, or a notify that arrived after a restart; the
+  queue is in-memory only). The service logs
+  `Notify for job ... does not match any queued outbound job`.
 - **"SFTPGo user can't see files"** — confirm each user's root
   directory in the SFTPGo admin UI is set to
   `/srv/sftpgo/synergyfax_ftp` (matches the `docker-compose.yml`
